@@ -604,7 +604,7 @@ impl GeminiSessionManager {
         if !self.has_credentials() {
             return Err(GeminiError::new(
                 GeminiErrorCode::AuthMissing,
-                "Gemini session cookies are missing. Configure GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID, or an unsanitized HAR.",
+                "Gemini session cookies are missing. Run with --auth to save your cookie to .env, or configure GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID, or an unsanitized HAR.",
             ));
         }
 

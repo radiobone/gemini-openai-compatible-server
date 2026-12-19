@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use http::HeaderValue;
 use serde_json::Value;
 
 use crate::gemini::extract_session_from_har;
@@ -56,10 +59,30 @@ impl Default for Config {
 pub struct LoadConfigOverrides {
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub cookie: Option<String>,
     pub har_path: Option<PathBuf>,
     pub authuser: Option<u32>,
     pub env_file: Option<PathBuf>,
     pub gemini_base_url: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedCookieInput {
+    pub cookie_header: String,
+    pub cookie_count: usize,
+    pub has_secure_1psid: bool,
+    pub wrapped_bare_value: bool,
+}
+
+impl fmt::Debug for ParsedCookieInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedCookieInput")
+            .field("cookie_header", &"<REDACTED>")
+            .field("cookie_count", &self.cookie_count)
+            .field("has_secure_1psid", &self.has_secure_1psid)
+            .field("wrapped_bare_value", &self.wrapped_bare_value)
+            .finish()
+    }
 }
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -321,7 +344,7 @@ fn parse_cookie_file_content(raw: &str) -> Option<String> {
         }
     }
 
-    // Netscape cookies.txt (7 tab-separated columns).
+    // Netscape cookies.txt (7 tab-separated columns; cols 1 and 3 are TRUE/FALSE booleans).
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -334,7 +357,10 @@ fn parse_cookie_file_content(raw: &str) -> Option<String> {
         for line in &lines {
             let clean = line.strip_prefix("#HttpOnly_").unwrap_or(line);
             let cols: Vec<&str> = clean.split('\t').collect();
-            if cols.len() < 7 {
+            if cols.len() < 7
+                || !(cols[1].eq_ignore_ascii_case("true") || cols[1].eq_ignore_ascii_case("false"))
+                || !(cols[3].eq_ignore_ascii_case("true") || cols[3].eq_ignore_ascii_case("false"))
+            {
                 looks_netscape = false;
                 break;
             }
@@ -355,6 +381,679 @@ fn parse_cookie_file_content(raw: &str) -> Option<String> {
     }
 
     normalize_raw_cookie_header(text)
+}
+
+fn strip_bracketed_paste_markers(raw: &str) -> String {
+    raw.replace("\x1b[200~", "").replace("\x1b[201~", "")
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b > 0x20 && b < 0x7f && !matches!(b, b'=' | b';'))
+}
+
+fn strip_outer_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        if bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+            let inner = &s[1..s.len() - 1];
+            if !inner.contains('"') {
+                return inner.trim();
+            }
+        } else if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+            let inner = &s[1..s.len() - 1];
+            if !inner.contains('\'') {
+                return inner.trim();
+            }
+        }
+    }
+    s
+}
+
+fn tokenize_curl_command(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\r' | '\n' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\\' => match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some(next) => {
+                    chars.next();
+                    current.push(next);
+                    in_token = true;
+                }
+                None => {}
+            },
+            '^' => match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                Some('"') => {
+                    // Windows Chrome "Copy as cURL (cmd)" quotes arguments with ^" ... ^".
+                    chars.next();
+                    in_token = true;
+                    while let Some(c) = chars.next() {
+                        if c == '^' {
+                            match chars.peek().copied() {
+                                Some('"') => {
+                                    chars.next();
+                                    break;
+                                }
+                                Some(escaped) => {
+                                    chars.next();
+                                    current.push(escaped);
+                                }
+                                None => break,
+                            }
+                        } else {
+                            current.push(c);
+                        }
+                    }
+                }
+                Some(next) => {
+                    chars.next();
+                    current.push(next);
+                    in_token = true;
+                }
+                None => {}
+            },
+            '$' if chars.peek() == Some(&'\'') => {
+                // ANSI-C quoting: $'...'
+                chars.next();
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        break;
+                    }
+                    if c == '\\' {
+                        match chars.next() {
+                            Some('n') => current.push('\n'),
+                            Some('r') => current.push('\r'),
+                            Some('t') => current.push('\t'),
+                            Some('\'') => current.push('\''),
+                            Some('"') => current.push('"'),
+                            Some('\\') => current.push('\\'),
+                            Some(other) => {
+                                current.push('\\');
+                                current.push(other);
+                            }
+                            None => break,
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    current.push(c);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        match chars.peek().copied() {
+                            Some('\n') => {
+                                chars.next();
+                            }
+                            Some('\r') => {
+                                chars.next();
+                                if chars.peek() == Some(&'\n') {
+                                    chars.next();
+                                }
+                            }
+                            Some(esc @ ('"' | '\\' | '$' | '`')) => {
+                                chars.next();
+                                current.push(esc);
+                            }
+                            _ => current.push('\\'),
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                }
+            }
+            other => {
+                current.push(other);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn extract_cookie_header_value(header_line: &str) -> Option<&str> {
+    let (name, value) = header_line.split_once(':')?;
+    if name.trim().eq_ignore_ascii_case("cookie") {
+        let v = value.trim();
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_cookie_from_curl(raw: &str) -> Result<Option<String>, String> {
+    let tokens = tokenize_curl_command(raw);
+    let Some(first) = tokens.first() else {
+        return Ok(None);
+    };
+    if !first.eq_ignore_ascii_case("curl") && !first.eq_ignore_ascii_case("curl.exe") {
+        return Ok(None);
+    }
+
+    let mut cookie_parts = Vec::new();
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "-b" || tok == "--cookie" {
+            if let Some(val) = tokens.get(i + 1) {
+                let v = val.trim();
+                if !v.is_empty() {
+                    cookie_parts.push(v.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok.strip_prefix("--cookie=") {
+            let v = val.trim();
+            if !v.is_empty() {
+                cookie_parts.push(v.to_string());
+            }
+        } else if let Some(val) = tok.strip_prefix("-b") {
+            let v = val.trim();
+            if !v.is_empty() {
+                cookie_parts.push(v.to_string());
+            }
+        } else if tok == "-H" || tok == "--header" {
+            if let Some(val) = tokens.get(i + 1) {
+                if let Some(cookie_val) = extract_cookie_header_value(val) {
+                    cookie_parts.push(cookie_val.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = tok.strip_prefix("--header=") {
+            if let Some(cookie_val) = extract_cookie_header_value(val) {
+                cookie_parts.push(cookie_val.to_string());
+            }
+        } else if let Some(val) = tok.strip_prefix("-H") {
+            if let Some(cookie_val) = extract_cookie_header_value(val) {
+                cookie_parts.push(cookie_val.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if cookie_parts.is_empty() {
+        return Err(
+            "No Cookie header (-b, --cookie, or -H 'Cookie: ...') found in the pasted cURL command."
+                .to_string(),
+        );
+    }
+
+    let combined = cookie_parts.join("; ");
+    normalize_raw_cookie_header(&combined)
+        .map(Some)
+        .ok_or_else(|| "Cookie header in the pasted cURL command was empty.".to_string())
+}
+
+fn parse_tab_separated_cookie_rows(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut pairs = Vec::new();
+    for line in &lines {
+        let mut cols = line.split('\t');
+        let name = cols.next()?.trim();
+        let value = cols.next()?.trim();
+        if name.eq_ignore_ascii_case("name") && value.eq_ignore_ascii_case("value") {
+            continue;
+        }
+        if !is_valid_cookie_name(name) || value.is_empty() {
+            return None;
+        }
+        // If col 2 looks like a domain (e.g. Chrome DevTools Application -> Cookies table),
+        // filter non-Google domains just like JSON/Netscape exports.
+        if let Some(col2) = cols.next().map(str::trim).filter(|s| !s.is_empty()) {
+            if col2.contains('.') && !is_google_domain(col2) {
+                continue;
+            }
+        }
+        pairs.push(format!("{name}={value}"));
+    }
+
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+fn finalize_parsed_cookie(
+    cookie_header: String,
+    wrapped_bare_value: bool,
+) -> Result<ParsedCookieInput, String> {
+    if HeaderValue::from_str(&cookie_header).is_err() {
+        return Err(
+            "Invalid cookie input: contains control characters or non-ASCII bytes that cannot be sent in an HTTP Cookie header."
+                .to_string(),
+        );
+    }
+
+    let mut cookie_count = 0usize;
+    let mut non_empty_value_count = 0usize;
+    let mut has_secure_1psid = false;
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, val)) = trimmed.split_once('=') {
+            let clean_name = name.trim();
+            let clean_val = val.trim();
+            if !clean_name.is_empty() {
+                cookie_count += 1;
+                if !clean_val.is_empty() {
+                    non_empty_value_count += 1;
+                    if clean_name == "__Secure-1PSID" {
+                        has_secure_1psid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if cookie_count == 0 || non_empty_value_count == 0 {
+        return Err(
+            "Invalid cookie format: expected a non-empty Cookie header (e.g. \"__Secure-1PSID=...; __Secure-1PSIDTS=...\"), cURL command, JSON export, or __Secure-1PSID value."
+                .to_string(),
+        );
+    }
+
+    Ok(ParsedCookieInput {
+        cookie_header,
+        cookie_count,
+        has_secure_1psid,
+        wrapped_bare_value,
+    })
+}
+
+fn parse_cookie_input_inner(raw: &str, allow_env_unwrap: bool) -> Result<ParsedCookieInput, String> {
+    let cleaned = strip_bracketed_paste_markers(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "No Gemini cookie provided. Pass a Cookie header (e.g. \"__Secure-1PSID=...; __Secure-1PSIDTS=...\"), cURL command, JSON export, or __Secure-1PSID value."
+                .to_string(),
+        );
+    }
+
+    // 1. Unwrap GEMINI_COOKIE=... or export GEMINI_COOKIE=... if pasted from a .env file.
+    if allow_env_unwrap && !trimmed.contains('\n') && !trimmed.contains('\r') {
+        let candidate = trimmed
+            .strip_prefix("export ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Some((k, _)) = candidate.split_once('=') {
+            if k.trim() == "GEMINI_COOKIE" {
+                let parsed = parse_dot_env(trimmed);
+                let inner = parsed.get("GEMINI_COOKIE").map(String::as_str).unwrap_or("");
+                if inner.trim().is_empty() {
+                    return Err("GEMINI_COOKIE value is empty.".to_string());
+                }
+                return parse_cookie_input_inner(inner, false);
+            }
+        }
+    }
+
+    // 2. Chrome/Firefox/Safari "Copy as cURL" command.
+    if let Some(curl_cookie) = extract_cookie_from_curl(trimmed)? {
+        return finalize_parsed_cookie(curl_cookie, false);
+    }
+
+    // 3. JSON cookie array/object (e.g. Cookie-Editor / EditThisCookie exports).
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|_| "Invalid JSON cookie input: failed to parse JSON.".to_string())?;
+        let extracted = match parsed {
+            Value::Array(arr) => serialize_cookie_array(&arr),
+            Value::Object(map) => {
+                if let Some(Value::Array(cookies)) = map.get("cookies") {
+                    serialize_cookie_array(cookies)
+                } else {
+                    let mut pairs = Vec::new();
+                    for (k, v) in map {
+                        let key = k.trim();
+                        if !is_valid_cookie_name(key) {
+                            continue;
+                        }
+                        match v {
+                            Value::String(s) => pairs.push(format!("{key}={s}")),
+                            Value::Number(n) => pairs.push(format!("{key}={n}")),
+                            Value::Bool(b) => pairs.push(format!("{key}={b}")),
+                            _ => {}
+                        }
+                    }
+                    if pairs.is_empty() {
+                        None
+                    } else {
+                        Some(pairs.join("; "))
+                    }
+                }
+            }
+            _ => None,
+        };
+        let header = extracted
+            .ok_or_else(|| "No valid Google cookies found in JSON cookie input.".to_string())?;
+        return finalize_parsed_cookie(header, false);
+    }
+
+    // 4. Netscape cookies.txt (7 tab-separated columns).
+    let netscape_lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && (!l.starts_with('#') || l.starts_with("#HttpOnly_")))
+        .collect();
+    if !netscape_lines.is_empty() {
+        let mut looks_netscape = true;
+        let mut netscape_pairs = Vec::new();
+        for line in &netscape_lines {
+            let clean = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+            let cols: Vec<&str> = clean.split('\t').collect();
+            if cols.len() < 7
+                || !(cols[1].eq_ignore_ascii_case("true") || cols[1].eq_ignore_ascii_case("false"))
+                || !(cols[3].eq_ignore_ascii_case("true") || cols[3].eq_ignore_ascii_case("false"))
+            {
+                looks_netscape = false;
+                break;
+            }
+            let domain = cols[0];
+            let name = cols[5];
+            let value = cols[6];
+            if is_google_domain(domain) && is_valid_cookie_name(name) {
+                netscape_pairs.push(format!("{name}={value}"));
+            }
+        }
+        if looks_netscape {
+            if netscape_pairs.is_empty() {
+                return Err("No Google cookies found in Netscape cookies input.".to_string());
+            }
+            return finalize_parsed_cookie(netscape_pairs.join("; "), false);
+        }
+    }
+
+    // 5. Tab-separated cookie rows (e.g. copied from DevTools Cookies table).
+    if trimmed.contains('\t') {
+        if let Some(tab_header) = parse_tab_separated_cookie_rows(trimmed) {
+            return finalize_parsed_cookie(tab_header, false);
+        }
+    }
+
+    // 6. Raw Cookie header (with optional "Cookie:" prefix or matching outer quotes) or bare __Secure-1PSID value.
+    let unquoted = strip_outer_matching_quotes(trimmed);
+    let normalized = normalize_raw_cookie_header(unquoted).ok_or_else(|| {
+        "No Gemini cookie provided. Pass a Cookie header (e.g. \"__Secure-1PSID=...; __Secure-1PSIDTS=...\"), cURL command, JSON export, or __Secure-1PSID value."
+            .to_string()
+    })?;
+
+    let segments: Vec<&str> = normalized
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if segments.iter().any(|s| s.contains('=')) {
+        let mut valid_pairs = Vec::new();
+        for seg in segments {
+            if let Some((name, val)) = seg.split_once('=') {
+                let clean_name = name.trim();
+                let clean_val = val.trim();
+                if is_valid_cookie_name(clean_name) {
+                    valid_pairs.push(format!("{clean_name}={clean_val}"));
+                }
+            }
+        }
+        if valid_pairs.is_empty() {
+            return Err(
+                "Invalid cookie format: expected valid name=value cookie pairs (e.g. \"__Secure-1PSID=...; __Secure-1PSIDTS=...\")."
+                    .to_string(),
+            );
+        }
+        finalize_parsed_cookie(valid_pairs.join("; "), false)
+    } else if segments.len() == 1 && !segments[0].chars().any(char::is_whitespace) {
+        // Bare __Secure-1PSID cookie value pasted directly.
+        finalize_parsed_cookie(format!("__Secure-1PSID={}", segments[0]), true)
+    } else {
+        Err(
+            "Invalid cookie format: expected a Cookie header (e.g. \"__Secure-1PSID=...; __Secure-1PSIDTS=...\"), cURL command, JSON export, or __Secure-1PSID value."
+                .to_string(),
+        )
+    }
+}
+
+/// Parses and validates a Gemini cookie string supplied via `--auth`.
+/// Supports raw `Cookie` headers, `Cookie: ...`, `GEMINI_COOKIE=...`, Chrome/Firefox `cURL` commands,
+/// JSON cookie exports, Netscape `cookies.txt`, tab-separated rows, and bare `__Secure-1PSID` values.
+pub fn parse_cookie_input(raw: &str) -> Result<ParsedCookieInput, String> {
+    parse_cookie_input_inner(raw, true)
+}
+
+fn load_cookie_from_file_path(path: &Path) -> Result<ParsedCookieInput, String> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("har"))
+    {
+        let har = extract_session_from_har(path).map_err(|e| e.to_string())?;
+        let Some(header) = har.cookie_header.filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "HAR file {} contains 0 cookies (Chrome strips cookies unless \"Export HAR (with sensitive data)\" is enabled).",
+                path.display()
+            ));
+        };
+        return parse_cookie_input(&header);
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read cookie file {}: {e}", path.display()))?;
+    parse_cookie_input(&content)
+}
+
+/// Resolves `--auth` input from either a direct cookie value or a cookie/HAR file (`@path` or an existing file path).
+pub fn resolve_cookie_input(raw: &str, cwd: &Path) -> Result<ParsedCookieInput, String> {
+    let cleaned = strip_bracketed_paste_markers(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return parse_cookie_input(trimmed);
+    }
+
+    if let Some(file_spec) = trimmed.strip_prefix('@') {
+        let file_spec = file_spec.trim();
+        if file_spec.is_empty() {
+            return Err("Expected a file path after '@'.".to_string());
+        }
+        let path = resolve_path(cwd, Path::new(file_spec));
+        return load_cookie_from_file_path(&path);
+    }
+
+    if !trimmed.contains('=')
+        && !trimmed.contains(';')
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+    {
+        let candidate = resolve_path(cwd, Path::new(trimmed));
+        if candidate.is_file() {
+            return load_cookie_from_file_path(&candidate);
+        }
+    }
+
+    parse_cookie_input(trimmed)
+}
+
+pub fn resolve_env_file_path(env_file: Option<&Path>, cwd: &Path) -> PathBuf {
+    match env_file {
+        Some(p) => resolve_path(cwd, p),
+        None => cwd.join(".env"),
+    }
+}
+
+pub fn format_dot_env_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn match_dot_env_key(line: &str, target_key: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (export_prefix, rest) = if let Some(after_export) = trimmed.strip_prefix("export ") {
+        ("export ", after_export.trim())
+    } else {
+        ("", trimmed)
+    };
+    let (key, _) = rest.split_once('=')?;
+    if key.trim() == target_key {
+        Some(export_prefix)
+    } else {
+        None
+    }
+}
+
+pub fn upsert_dot_env_var(existing: Option<&str>, key: &str, value: &str) -> String {
+    let formatted = format_dot_env_value(value);
+    let Some(raw) = existing.filter(|s| !s.is_empty()) else {
+        return format!("{key}={formatted}\n");
+    };
+
+    let (bom, body) = match raw.strip_prefix('\u{FEFF}') {
+        Some(rest) => ("\u{FEFF}", rest),
+        None => ("", raw),
+    };
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+
+    for line in body.lines() {
+        if let Some(export_prefix) = match_dot_env_key(line, key) {
+            if !replaced {
+                out_lines.push(format!("{export_prefix}{key}={formatted}"));
+                replaced = true;
+            }
+            // Drop any duplicate uncommented assignments for the same key.
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !replaced {
+        out_lines.push(format!("{key}={formatted}"));
+    }
+
+    let mut result = String::with_capacity(raw.len() + formatted.len() + key.len() + 8);
+    result.push_str(bom);
+    result.push_str(&out_lines.join(eol));
+    result.push_str(eol);
+    result
+}
+
+pub fn save_cookie_to_env_file(path: &Path, cookie_header: &str) -> Result<(), String> {
+    let existed = path.exists();
+    let existing = if existed {
+        Some(
+            fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let updated = upsert_dot_env_var(existing.as_deref(), "GEMINI_COOKIE", cookie_header);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    if existed {
+        fs::write(path, updated.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    } else {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+        file.write_all(updated.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(())
 }
 
 fn parse_model_map(raw: Option<&str>) -> Result<BTreeMap<String, Option<String>>, String> {
@@ -508,6 +1207,7 @@ pub fn load_config_from(
     };
 
     // Resolve cookies in strict priority order:
+    // 0) CLI --auth override
     // 1) GEMINI_COOKIE
     // 2) GEMINI_COOKIE_FILE
     // 3) GEMINI_SECURE_1PSID (+ optional GEMINI_SECURE_1PSIDTS, GEMINI_SECURE_1PSIDCC)
@@ -516,10 +1216,24 @@ pub fn load_config_from(
     let mut cookie_source: Option<String> = None;
     let mut har_sanitized = false;
 
-    if let Some(raw_cookie) = non_empty(merged.get("GEMINI_COOKIE")) {
+    if let Some(raw_cookie) = overrides
+        .cookie
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(normalized) = normalize_raw_cookie_header(raw_cookie) {
             cookie_header = Some(normalized);
-            cookie_source = Some("env".to_string());
+            cookie_source = Some("cli".to_string());
+        }
+    }
+
+    if cookie_header.is_none() {
+        if let Some(raw_cookie) = non_empty(merged.get("GEMINI_COOKIE")) {
+            if let Some(normalized) = normalize_raw_cookie_header(raw_cookie) {
+                cookie_header = Some(normalized);
+                cookie_source = Some("env".to_string());
+            }
         }
     }
 

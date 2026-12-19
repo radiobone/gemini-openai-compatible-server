@@ -115,11 +115,11 @@ pub fn format_startup_summary(config: &Config, addr: SocketAddr, authenticated: 
             "  WARNING: The configured HAR file contains 0 cookies (Chrome strips cookies by default unless \"Export HAR (with sensitive data)\" is used).".to_string(),
         );
         lines.push(
-            "  Provide live credentials via GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID (+ GEMINI_SECURE_1PSIDTS), or an unsanitized --har file.".to_string(),
+            "  Provide live credentials via --auth (e.g. `--auth \"<cookie>\"` or bare `--auth`), GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID (+ GEMINI_SECURE_1PSIDTS), or an unsanitized --har file.".to_string(),
         );
     } else if !authenticated {
         lines.push(
-            "  HINT: No Gemini session cookies configured. Chat requests will return 401 until credentials are supplied via .env or env vars (GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID, or unsanitized GEMINI_HAR_PATH).".to_string(),
+            "  HINT: No Gemini session cookies configured. Chat requests will return 401 until you run with --auth (saves to .env) or supply credentials via .env / env vars (GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID, or unsanitized GEMINI_HAR_PATH).".to_string(),
         );
     }
 

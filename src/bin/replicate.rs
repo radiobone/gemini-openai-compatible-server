@@ -8,6 +8,7 @@ use clap::{Parser, ValueEnum};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use gemini_openai_compatible_server::auth::apply_auth_flag;
 use gemini_openai_compatible_server::config::{load_config, LoadConfigOverrides};
 use gemini_openai_compatible_server::gemini::{
     extract_session_from_har, GeminiBackend, GeminiWebClient, HarMessage,
@@ -42,6 +43,12 @@ impl Mode {
     about = "Replicates captured Gemini Web HAR messages through the OpenAI-compatible server"
 )]
 struct Cli {
+    /// Set and save Gemini cookie to .env (or --env-file) before replicating.
+    /// Pass a Cookie header, cURL command, JSON export, file path, `-` for stdin,
+    /// or omit the value to paste interactively.
+    #[arg(long, value_name = "COOKIE")]
+    auth: Option<Option<String>>,
+
     /// HAR file to load captured turns from (defaults to GEMINI_HAR_PATH, ./gemini.google.com.har, or built-in "hello")
     #[arg(long)]
     har: Option<PathBuf>,
@@ -442,8 +449,20 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
     }
 
+    let cwd = std::env::current_dir().map_err(|e| format!("Failed to determine cwd: {e}"))?;
+    let auth_result = if let Some(auth_opt) = cli.auth {
+        let saved = apply_auth_flag(auth_opt.as_deref(), cli.env_file.as_deref(), &cwd)?;
+        for line in saved.format_summary_lines(&cwd) {
+            println!("{line}");
+        }
+        Some(saved)
+    } else {
+        None
+    };
+
     // 2. Load Config via src/config.rs (respecting --authuser > GEMINI_AUTHUSER > HAR > 0)
     let config = load_config(LoadConfigOverrides {
+        cookie: auth_result.as_ref().map(|r| r.cookie_header.clone()),
         har_path: resolved_har_path.clone(),
         authuser: cli.authuser,
         env_file: cli.env_file.clone(),
@@ -487,9 +506,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                         "NOTE: Falling back to --mode replay because no live Google session cookies are configured.\n\
                          {reason}\n\
                          \x20 To replicate against live gemini.google.com, supply cookies via any of:\n\
-                         \x20   1) Chrome DevTools -> \"Export HAR (with sensitive data)\" -> GEMINI_HAR_PATH=/path/to/full.har cargo run --bin replicate -- --mode live\n\
-                         \x20   2) GEMINI_COOKIE=\"__Secure-1PSID=...; __Secure-1PSIDTS=...\" GEMINI_AUTHUSER=1 cargo run --bin replicate -- --mode live\n\
-                         \x20   3) GEMINI_SECURE_1PSID=\"...\" GEMINI_SECURE_1PSIDTS=\"...\" GEMINI_AUTHUSER=1 cargo run --bin replicate -- --mode live"
+                         \x20   1) cargo run --bin replicate -- --auth \"__Secure-1PSID=...; __Secure-1PSIDTS=...\" --mode live  (or bare `--auth` to paste interactively)\n\
+                         \x20   2) Chrome DevTools -> \"Export HAR (with sensitive data)\" -> GEMINI_HAR_PATH=/path/to/full.har cargo run --bin replicate -- --mode live\n\
+                         \x20   3) GEMINI_COOKIE=\"__Secure-1PSID=...; __Secure-1PSIDTS=...\" GEMINI_AUTHUSER=1 cargo run --bin replicate -- --mode live\n\
+                         \x20   4) GEMINI_SECURE_1PSID=\"...\" GEMINI_SECURE_1PSIDTS=\"...\" GEMINI_AUTHUSER=1 cargo run --bin replicate -- --mode live"
                     ));
                     Mode::Replay
                 }
@@ -498,9 +518,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 if config.cookie_header.is_none() {
                     return Err(
                         "Cannot run in --mode live without Google session cookies (or --server-url). \
-                         Chrome strips cookies from default HAR exports. Provide GEMINI_COOKIE, GEMINI_COOKIE_FILE, \
-                         GEMINI_SECURE_1PSID (+ GEMINI_SECURE_1PSIDTS), or an unsanitized HAR exported with \
-                         \"Export HAR (with sensitive data)\", or run with --mode replay."
+                         Pass --auth (e.g. `--auth \"<cookie>\"` or bare `--auth` to paste interactively), \
+                         or provide GEMINI_COOKIE, GEMINI_COOKIE_FILE, GEMINI_SECURE_1PSID (+ GEMINI_SECURE_1PSIDTS), \
+                         or an unsanitized HAR exported with \"Export HAR (with sensitive data)\", or run with --mode replay."
                             .to_string(),
                     );
                 }

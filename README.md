@@ -6,6 +6,29 @@ An idiomatic, production-grade **Rust** (`axum` + `tokio` + `reqwest`) HTTP prox
 
 ---
 
+## Install
+
+Requires `curl`, `git`, and Rust `1.89+` (`rustc` / `cargo`, e.g. from [rustup.rs](https://rustup.rs)).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/radiobone/gemini-openai-compatible-server/main/install.sh | sh
+```
+
+This clones (or fast-forwards) the repository into `~/.local/share/gemini-openai-compatible-server`, builds `gemini-openai-compatible-server` in release mode with `--locked`, and installs the binary to `~/.local/bin/gemini-openai-compatible-server`. From an existing clone, run `./install.sh` to build and install from that checkout directly.
+
+- **Verify:** Run `gemini-openai-compatible-server --help` (add `~/.local/bin` to `PATH` if needed, or run `~/.local/bin/gemini-openai-compatible-server --help`).
+- **Update:** Re-run the install command above to fast-forward the checkout and rebuild the binary.
+- **Options:** Pass `--bin-dir DIR` to install into a different directory, or `--help` to show usage:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/radiobone/gemini-openai-compatible-server/main/install.sh | sh -s -- --bin-dir "$HOME/bin"
+  ```
+- **Uninstall:** Remove the binary, its install receipt, and the managed source checkout:
+  ```sh
+  rm -rf ~/.local/bin/gemini-openai-compatible-server ~/.local/bin/.gemini-openai-compatible-server.install ~/.local/share/gemini-openai-compatible-server
+  ```
+
+---
+
 ## Architecture
 
 ```text
@@ -38,10 +61,12 @@ Gemini Web Upstream (gemini.google.com or local src/replay.rs HAR wire-replay mo
 
 ```text
 Cargo.toml              # Rust 2021 crate (default binary + replicate CLI)
+install.sh              # Standalone POSIX sh installer (curl | sh or ./install.sh)
 src/
   lib.rs                # Library crate root
-  main.rs               # Server CLI entrypoint (clap + graceful SIGINT/SIGTERM)
-  config.rs             # .env + env + CLI config loader & 4-tier cookie resolution
+  main.rs               # Server CLI entrypoint (clap + --auth + graceful SIGINT/SIGTERM)
+  auth.rs               # Interactive/stdin/CLI --auth cookie handler & .env persistence
+  config.rs             # .env + env + CLI config loader & cookie resolution
   server.rs             # Axum HTTP server (/health, /v1/models, /v1/chat/completions, CORS)
   replay.rs             # Local HAR wire-replay mock upstream (>21 KiB headers, Brotli rt=c)
   bin/
@@ -64,7 +89,7 @@ docs/
 ```
 
 **Requirements:**
-- Rust toolchain (`rustc` / `cargo`, tested on `1.93.1`)
+- Rust toolchain `1.89+` (`rustc` / `cargo`, tested on `1.93.1`)
 
 ---
 
@@ -74,9 +99,29 @@ docs/
 
 By default, Chrome DevTools (*"Save all as HAR with content"*) **strips all sensitive HTTP headers** (`Cookie`, `Set-Cookie`, `Authorization`) before writing the `.har` file. Without authenticated Google first-party cookies (`__Secure-1PSID`, `__Secure-1PSIDTS`, etc.), `GET https://gemini.google.com/app` succeeds (`200 OK`) but **omits `SNlM0e`**, so chat generation requests cannot be authenticated.
 
-To run against live `gemini.google.com`, supply cookies using **any one of these three methods** (resolved in priority order by `src/config.rs`):
+To run against live `gemini.google.com`, supply cookies using **any of these methods** (resolved in priority order by `src/config.rs`):
 
-#### Option 1: Export HAR *with sensitive data* (`GEMINI_HAR_PATH` / `--har`)
+#### Option 1 (Simplest): Pass `--auth` (saves to `.env` and starts the server)
+Copy your Gemini `Cookie` header from Chrome DevTools → **Network** (or use **Copy as cURL**, a Cookie-Editor JSON export, Netscape `cookies.txt`, or a bare `__Secure-1PSID` value), then pass it after `--auth`:
+
+```bash
+# Pass the cookie directly after --auth (saves GEMINI_COOKIE to .env and starts the server)
+gemini-openai-compatible-server --auth "__Secure-1PSID=...; __Secure-1PSIDTS=..."
+# or with cargo run:
+cargo run -- --auth "__Secure-1PSID=...; __Secure-1PSIDTS=..."
+
+# Or omit the value to paste interactively (hidden input, no shell escaping or length truncation):
+gemini-openai-compatible-server --auth
+
+# Or pipe directly from your clipboard (macOS) / stdin:
+pbpaste | gemini-openai-compatible-server --auth
+# or explicitly from stdin:
+pbpaste | gemini-openai-compatible-server --auth -
+```
+
+`--auth` automatically normalizes `Cookie: ...`, cURL commands, JSON/Netscape exports, tab-separated DevTools rows, `@file` paths, and bare `__Secure-1PSID` values, saves `GEMINI_COOKIE` to `.env` (or `--env-file <path>`) with `0600` permissions when created, and starts the server immediately. On subsequent runs, simply start the server without `--auth` and it will load the saved cookie from `.env`.
+
+#### Option 2: Export HAR *with sensitive data* (`GEMINI_HAR_PATH` / `--har`)
 1. In Chrome DevTools → **Network** tab on `https://gemini.google.com`, check **Preserve log**, send a message, then click **Export HAR (with sensitive data)** (enable under DevTools Settings → Preferences → Network → *"Allow to generate HAR with sensitive data"*).
 2. Point the server to that local HAR file (never commit `.har` files):
    ```bash
@@ -86,7 +131,7 @@ To run against live `gemini.google.com`, supply cookies using **any one of these
    ```
    The server extracts `gemini.google.com` cookies and auto-detects the `/u/<N>/` account slot from the HAR when `GEMINI_AUTHUSER` is left unset.
 
-#### Option 2: Full `Cookie` Header (`GEMINI_COOKIE`, `.env`, or `GEMINI_COOKIE_FILE`)
+#### Option 3: Full `Cookie` Header (`GEMINI_COOKIE`, `.env`, or `GEMINI_COOKIE_FILE`)
 1. In Chrome DevTools → **Network** tab on `https://gemini.google.com`, click any `StreamGenerate` or `/app` request and copy the `Cookie` request header value.
 2. Put it in a local `.env` file (copied from `.env.example`) or pass via environment / file:
    ```bash
@@ -96,7 +141,7 @@ To run against live `gemini.google.com`, supply cookies using **any one of these
    ```
    Or point `GEMINI_COOKIE_FILE=/path/to/cookies.txt` to a file containing a raw `Cookie` header string, JSON cookie array/object, or Netscape `cookies.txt` export.
 
-#### Option 3: Individual Google 1P Session Cookies (`GEMINI_SECURE_1PSID` + `GEMINI_SECURE_1PSIDTS`)
+#### Option 4: Individual Google 1P Session Cookies (`GEMINI_SECURE_1PSID` + `GEMINI_SECURE_1PSIDTS`)
 Copy `__Secure-1PSID` and `__Secure-1PSIDTS` (plus optional `__Secure-1PSIDCC`) from DevTools → **Application** → **Cookies** → `https://gemini.google.com`:
 ```bash
 GEMINI_SECURE_1PSID="<value>" \
@@ -126,10 +171,12 @@ cargo run -- --authuser 1
 # 1. Build optimized release binaries (server + replicate CLI)
 cargo build --release
 
-# 2. Copy example environment file and configure credentials
-cp .env.example .env
+# 2. Save your Gemini cookie to .env and start the server (default: http://127.0.0.1:3000)
+cargo run -- --auth "__Secure-1PSID=...; __Secure-1PSIDTS=..."
+# or paste interactively (hidden input):
+cargo run -- --auth
 
-# 3. Start the server (default: http://127.0.0.1:3000)
+# 3. On subsequent runs, start directly (loads saved cookie from .env)
 cargo run
 # or run the release binary directly:
 ./target/release/gemini-openai-compatible-server --host 127.0.0.1 --port 3000 --authuser 1 --env-file .env
@@ -148,6 +195,7 @@ curl -s http://127.0.0.1:3000/health
 | `HOST` | `127.0.0.1` | Bind address (keep localhost unless using `OPENAI_API_KEY` + TLS) |
 | `PORT` | `3000` | Listening port (`-p` / `--port`) |
 | `OPENAI_API_KEY` | *(unset)* | Optional Bearer token enforced on `/v1/*` routes |
+| `--auth [<COOKIE>]` | *(unset)* | Priority 0 (CLI): parse cookie, save to `.env` (or `--env-file`), and start server |
 | `GEMINI_COOKIE` | *(unset)* | Priority 1: raw `Cookie` header string |
 | `GEMINI_COOKIE_FILE` | *(unset)* | Priority 2: path to raw cookie string, JSON, or Netscape cookie file |
 | `GEMINI_SECURE_1PSID` | *(unset)* | Priority 3: `__Secure-1PSID` cookie value |

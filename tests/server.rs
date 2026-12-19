@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,8 +14,12 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use gemini_openai_compatible_server::auth::{
+    apply_auth_flag_with_reader, needs_more_interactive_lines, read_interactive_from_buf_read,
+};
 use gemini_openai_compatible_server::config::{
-    load_config_from, parse_dot_env, Config, LoadConfigOverrides,
+    format_dot_env_value, load_config_from, parse_cookie_input, parse_dot_env,
+    resolve_cookie_input, save_cookie_to_env_file, upsert_dot_env_var, Config, LoadConfigOverrides,
 };
 use gemini_openai_compatible_server::gemini::{
     BoxFuture, GeminiBackend, GeminiError, GeminiErrorCode, GeminiEvent, GeminiEventStream,
@@ -1697,4 +1703,502 @@ fn startup_summary_never_leaks_secrets_and_prints_sanitized_har_hints() {
     assert!(summary.contains("API key auth: enabled"));
     assert!(!summary.contains("super-secret-api-key"));
     assert!(!summary.contains("super-secret-cookie"));
+}
+
+// ============================================================================
+// 6. --auth cookie parsing, .env persistence, interactive input & CLI E2E
+// ============================================================================
+
+#[test]
+fn parse_cookie_input_accepts_common_formats_and_rejects_invalid_without_leaking() {
+    // Raw Cookie header
+    let raw = parse_cookie_input("__Secure-1PSID=sid_val; __Secure-1PSIDTS=ts_val").unwrap();
+    assert_eq!(
+        raw.cookie_header,
+        "__Secure-1PSID=sid_val; __Secure-1PSIDTS=ts_val"
+    );
+    assert_eq!(raw.cookie_count, 2);
+    assert!(raw.has_secure_1psid);
+    assert!(!raw.wrapped_bare_value);
+    assert!(!format!("{raw:?}").contains("sid_val"));
+
+    // Cookie: header prefix + matching outer quotes + bracketed paste markers
+    let prefixed = parse_cookie_input(
+        "\x1b[200~\"Cookie: __Secure-1PSID=sid_q; __Secure-1PSIDCC=cc_q\"\x1b[201~",
+    )
+    .unwrap();
+    assert_eq!(
+        prefixed.cookie_header,
+        "__Secure-1PSID=sid_q; __Secure-1PSIDCC=cc_q"
+    );
+    assert_eq!(prefixed.cookie_count, 2);
+
+    // .env line copy-paste (GEMINI_COOKIE=... and export GEMINI_COOKIE=...)
+    let from_env_line =
+        parse_cookie_input(r#"export GEMINI_COOKIE="__Secure-1PSID=env_sid; NID=nid_val""#)
+            .unwrap();
+    assert_eq!(
+        from_env_line.cookie_header,
+        "__Secure-1PSID=env_sid; NID=nid_val"
+    );
+
+    // Chrome DevTools "Copy as cURL (bash)" with -b, line continuations, and ANSI-C / escaped quotes
+    let curl_bash = r#"curl 'https://gemini.google.com/u/1/app' \
+  -H 'accept: text/html' \
+  -b $'__Secure-1PSID=curl_sid; __Secure-1PSIDTS=curl_ts; QUOTED=a\'b' \
+  -H 'user-agent: Mozilla/5.0'"#;
+    let from_curl_b = parse_cookie_input(curl_bash).unwrap();
+    assert_eq!(
+        from_curl_b.cookie_header,
+        "__Secure-1PSID=curl_sid; __Secure-1PSIDTS=curl_ts; QUOTED=a'b"
+    );
+    assert_eq!(from_curl_b.cookie_count, 3);
+    assert!(from_curl_b.has_secure_1psid);
+
+    // Firefox / older Chrome "Copy as cURL" with -H 'Cookie: ...'
+    let curl_header = r#"curl 'https://gemini.google.com/app' \
+  -H 'Cookie: __Secure-1PSID=hdr_sid; __Secure-1PSIDTS=hdr_ts'"#;
+    let from_curl_h = parse_cookie_input(curl_header).unwrap();
+    assert_eq!(
+        from_curl_h.cookie_header,
+        "__Secure-1PSID=hdr_sid; __Secure-1PSIDTS=hdr_ts"
+    );
+
+    // Windows Chrome "Copy as cURL (cmd)" with ^ continuations and ^" quotes
+    let curl_cmd = "curl ^\"https://gemini.google.com/app^\" ^\r\n  -H ^\"cookie: __Secure-1PSID=win_sid; __Secure-1PSIDTS=win_ts^\"";
+    let from_curl_cmd = parse_cookie_input(curl_cmd).unwrap();
+    assert_eq!(
+        from_curl_cmd.cookie_header,
+        "__Secure-1PSID=win_sid; __Secure-1PSIDTS=win_ts"
+    );
+
+    // cURL command missing cookies returns clear error
+    let curl_err = parse_cookie_input("curl 'https://gemini.google.com/app' -H 'accept: */*'")
+        .unwrap_err();
+    assert!(curl_err.contains("No Cookie header"));
+
+    // JSON cookie array export (filters non-Google domains)
+    let json_arr = json!([
+        { "name": "__Secure-1PSID", "value": "j1", "domain": ".google.com" },
+        { "name": "__Secure-1PSIDTS", "value": "j2", "domain": "gemini.google.com" },
+        { "name": "other", "value": "skip", "domain": "example.com" }
+    ])
+    .to_string();
+    let from_json = parse_cookie_input(&json_arr).unwrap();
+    assert_eq!(
+        from_json.cookie_header,
+        "__Secure-1PSID=j1; __Secure-1PSIDTS=j2"
+    );
+
+    // Netscape cookies.txt
+    let netscape = "# Netscape HTTP Cookie File\n\
+#HttpOnly_.google.com\tTRUE\t/\tTRUE\t1900000000\t__Secure-1PSID\tns1\n\
+gemini.google.com\tFALSE\t/\tTRUE\t1900000000\t__Secure-1PSIDTS\tns2\n\
+example.com\tFALSE\t/\tFALSE\t1900000000\tignore\tno\n";
+    let from_netscape = parse_cookie_input(netscape).unwrap();
+    assert_eq!(
+        from_netscape.cookie_header,
+        "__Secure-1PSID=ns1; __Secure-1PSIDTS=ns2"
+    );
+
+    // Tab-separated DevTools Application -> Cookies rows (with header & domain filtering)
+    let tsv = "Name\tValue\tDomain\tPath\n\
+__Secure-1PSID\ttsv_sid\t.google.com\t/\n\
+__Secure-1PSIDTS\ttsv_ts\t.google.com\t/\n\
+unrelated\tbad\texample.com\t/\n";
+    let from_tsv = parse_cookie_input(tsv).unwrap();
+    assert_eq!(
+        from_tsv.cookie_header,
+        "__Secure-1PSID=tsv_sid; __Secure-1PSIDTS=tsv_ts"
+    );
+
+    // Bare __Secure-1PSID value (no '=') wraps automatically
+    let bare = parse_cookie_input("g.a000bare_token_value.123").unwrap();
+    assert_eq!(
+        bare.cookie_header,
+        "__Secure-1PSID=g.a000bare_token_value.123"
+    );
+    assert_eq!(bare.cookie_count, 1);
+    assert!(bare.has_secure_1psid);
+    assert!(bare.wrapped_bare_value);
+
+    // Reject empty, empty-valued pairs, multi-word garbage, and non-ASCII secrets without leaking values
+    assert!(parse_cookie_input("   \n\t ").is_err());
+    assert!(parse_cookie_input("__Secure-1PSID=").is_err());
+    assert!(parse_cookie_input("not a valid cookie at all").is_err());
+    let non_ascii_err = parse_cookie_input("__Secure-1PSID=SECRET_🚀_VAL").unwrap_err();
+    assert!(!non_ascii_err.contains("SECRET_"));
+}
+
+#[test]
+fn resolve_cookie_input_loads_at_file_existing_file_and_har() {
+    let tmp = TempDir::new("auth-file-input");
+    let cookie_file = tmp.path.join("my-cookies.txt");
+    fs::write(&cookie_file, "__Secure-1PSID=file_sid; __Secure-1PSIDTS=file_ts\n").unwrap();
+
+    let via_at = resolve_cookie_input("@my-cookies.txt", &tmp.path).unwrap();
+    assert_eq!(
+        via_at.cookie_header,
+        "__Secure-1PSID=file_sid; __Secure-1PSIDTS=file_ts"
+    );
+
+    let via_path = resolve_cookie_input("my-cookies.txt", &tmp.path).unwrap();
+    assert_eq!(
+        via_path.cookie_header,
+        "__Secure-1PSID=file_sid; __Secure-1PSIDTS=file_ts"
+    );
+
+    let har_path = tmp.path.join("session.har");
+    fs::write(
+        &har_path,
+        json!({
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "startedDateTime": "2026-12-19T04:21:59.926Z",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://gemini.google.com/app",
+                        "headers": [{ "name": "cookie", "value": "__Secure-1PSID=har_sid" }],
+                        "cookies": []
+                    },
+                    "response": { "status": 200, "headers": [], "content": { "text": "" } }
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let via_har = resolve_cookie_input("session.har", &tmp.path).unwrap();
+    assert_eq!(via_har.cookie_header, "__Secure-1PSID=har_sid");
+}
+
+#[test]
+fn dot_env_upsert_and_save_preserve_comments_round_trip_and_set_permissions() {
+    // Lossless round-trip for tricky special characters
+    let tricky = r#"__Secure-1PSID=a"b'c\d # not comment; __Secure-1PSIDTS=e$f=g"#;
+    let formatted = format_dot_env_value(tricky);
+    let parsed = parse_dot_env(&format!("GEMINI_COOKIE={formatted}\n"));
+    assert_eq!(parsed.get("GEMINI_COOKIE").map(String::as_str), Some(tricky));
+
+    // Upsert preserves comments, other keys, CRLF, BOM, and export prefix while deduplicating
+    let existing = "\u{FEFF}# Keep me\r\nHOST=127.0.0.1\r\nexport GEMINI_COOKIE=old1\r\nPORT=3000\r\nGEMINI_COOKIE=old2\r\n";
+    let updated = upsert_dot_env_var(Some(existing), "GEMINI_COOKIE", "__Secure-1PSID=new_val");
+    assert!(updated.starts_with('\u{FEFF}'));
+    assert!(updated.contains("# Keep me\r\nHOST=127.0.0.1\r\n"));
+    assert!(updated.contains("export GEMINI_COOKIE=\"__Secure-1PSID=new_val\"\r\n"));
+    assert!(updated.contains("PORT=3000\r\n"));
+    assert!(!updated.contains("old1"));
+    assert!(!updated.contains("old2"));
+    assert_eq!(
+        parse_dot_env(&updated)
+            .get("GEMINI_COOKIE")
+            .map(String::as_str),
+        Some("__Secure-1PSID=new_val")
+    );
+
+    // Appends when absent or only commented out
+    let commented_only = "# GEMINI_COOKIE=commented\nPORT=4000\n";
+    let appended = upsert_dot_env_var(Some(commented_only), "GEMINI_COOKIE", "__Secure-1PSID=app");
+    assert!(appended.contains("# GEMINI_COOKIE=commented\n"));
+    assert_eq!(
+        parse_dot_env(&appended)
+            .get("GEMINI_COOKIE")
+            .map(String::as_str),
+        Some("__Secure-1PSID=app")
+    );
+
+    // save_cookie_to_env_file creates parent dirs and sets 0600 on Unix
+    let tmp = TempDir::new("auth-save-env");
+    let nested_env = tmp.path.join("nested").join("custom.env");
+    save_cookie_to_env_file(&nested_env, "__Secure-1PSID=saved_sid").unwrap();
+    let content = fs::read_to_string(&nested_env).unwrap();
+    assert_eq!(
+        parse_dot_env(&content)
+            .get("GEMINI_COOKIE")
+            .map(String::as_str),
+        Some("__Secure-1PSID=saved_sid")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&nested_env).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "newly created .env should have 0600 permissions");
+    }
+
+    // Updating existing .env copied from .env.example updates GEMINI_COOKIE in-place
+    let example = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env.example"),
+    )
+    .unwrap();
+    let dot_env = tmp.path.join(".env");
+    fs::write(&dot_env, &example).unwrap();
+    save_cookie_to_env_file(&dot_env, "__Secure-1PSID=ex_sid; __Secure-1PSIDTS=ex_ts").unwrap();
+    let loaded = load_config_from(LoadConfigOverrides::default(), &BTreeMap::new(), &tmp.path)
+        .expect("load updated .env");
+    assert_eq!(
+        loaded.cookie_header.as_deref(),
+        Some("__Secure-1PSID=ex_sid; __Secure-1PSIDTS=ex_ts")
+    );
+    assert_eq!(loaded.cookie_source.as_deref(), Some("env"));
+}
+
+#[test]
+fn load_config_cli_cookie_override_beats_env_and_dotenv() {
+    let tmp = TempDir::new("cfg-cli-cookie");
+    fs::write(tmp.path.join(".env"), "GEMINI_COOKIE=__Secure-1PSID=from_dotenv\n").unwrap();
+
+    let cfg = load_config_from(
+        LoadConfigOverrides {
+            cookie: Some("__Secure-1PSID=from_cli; __Secure-1PSIDTS=cli_ts".to_string()),
+            ..Default::default()
+        },
+        &env_map(&[("GEMINI_COOKIE", "__Secure-1PSID=from_env")]),
+        &tmp.path,
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.cookie_header.as_deref(),
+        Some("__Secure-1PSID=from_cli; __Secure-1PSIDTS=cli_ts")
+    );
+    assert_eq!(cfg.cookie_source.as_deref(), Some("cli"));
+}
+
+#[test]
+fn interactive_auth_multiline_reader_and_apply_flag_with_reader() {
+    // Single-line Cookie header finishes on line 1
+    assert!(!needs_more_interactive_lines("__Secure-1PSID=a\n"));
+    let mut single = Cursor::new("__Secure-1PSID=a\nignored_next_line\n");
+    assert_eq!(
+        read_interactive_from_buf_read(&mut single).unwrap(),
+        "__Secure-1PSID=a\n"
+    );
+
+    // Multi-line cURL continues across trailing '\'
+    let curl_input = "curl 'https://gemini.google.com/app' \\\n  -b '__Secure-1PSID=c1'\nignored\n";
+    let mut curl_reader = Cursor::new(curl_input);
+    let read_curl = read_interactive_from_buf_read(&mut curl_reader).unwrap();
+    assert!(read_curl.contains("__Secure-1PSID=c1"));
+    assert!(!read_curl.contains("ignored"));
+
+    // Multi-line JSON continues until valid JSON closes
+    let json_input = "[\n  {\"name\": \"__Secure-1PSID\", \"value\": \"j1\"}\n]\nignored\n";
+    let mut json_reader = Cursor::new(json_input);
+    let read_json = read_interactive_from_buf_read(&mut json_reader).unwrap();
+    assert!(read_json.contains("\"j1\""));
+    assert!(!read_json.contains("ignored"));
+
+    // Empty second line terminates even malformed JSON so the user is never trapped
+    assert!(!needs_more_interactive_lines("{broken\n\n"));
+
+    // apply_auth_flag_with_reader saves to custom --env-file and formats secret-free summary
+    let tmp = TempDir::new("auth-apply");
+    let mut stdin_mock = Cursor::new("Cookie: __Secure-1PSID=secret_psid; __Secure-1PSIDTS=secret_ts\n");
+    let saved = apply_auth_flag_with_reader(
+        None,
+        Some(PathBuf::from("my.env").as_path()),
+        &tmp.path,
+        &mut stdin_mock,
+    )
+    .unwrap();
+    assert_eq!(saved.cookie_count, 2);
+    assert!(saved.has_secure_1psid);
+    assert!(!format!("{saved:?}").contains("secret_psid"));
+
+    let summary = saved.format_summary_lines(&tmp.path).join("\n");
+    assert!(summary.contains("Saved Gemini cookie to my.env (2 cookies)"));
+    assert!(!summary.contains("secret_psid"));
+    assert!(!summary.contains("secret_ts"));
+
+    // Bare value summary includes helpful note; missing __Secure-1PSID includes warning
+    let mut empty = Cursor::new("");
+    let bare_saved = apply_auth_flag_with_reader(
+        Some("g.a000bare_secret"),
+        None,
+        &tmp.path,
+        &mut empty,
+    )
+    .unwrap();
+    let bare_summary = bare_saved.format_summary_lines(&tmp.path).join("\n");
+    assert!(bare_summary.contains("1 cookie"));
+    assert!(bare_summary.contains("Wrapped bare value"));
+    assert!(!bare_summary.contains("g.a000bare_secret"));
+
+    let non_psid = apply_auth_flag_with_reader(
+        Some("NID=only_nid"),
+        None,
+        &tmp.path,
+        &mut empty,
+    )
+    .unwrap();
+    let warn_summary = non_psid.format_summary_lines(&tmp.path).join("\n");
+    assert!(warn_summary.contains("Warning"));
+    assert!(!warn_summary.contains("only_nid"));
+}
+
+#[tokio::test]
+async fn server_binary_auth_flag_saves_to_dotenv_and_persists_across_restarts() {
+    let bin = env!("CARGO_BIN_EXE_gemini-openai-compatible-server");
+    let tmp = TempDir::new("bin-auth-e2e");
+
+    // 1. Start binary with inline --auth "<cookie>" (overrides any stale GEMINI_COOKIE env var)
+    let mut child1 = Command::new(bin)
+        .current_dir(&tmp.path)
+        .env("GEMINI_COOKIE", "__Secure-1PSID=stale_env_cookie")
+        .args([
+            "--auth",
+            "__Secure-1PSID=cli_secret_sid; __Secure-1PSIDTS=cli_secret_ts",
+            "--port",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server with --auth");
+
+    let mut reader1 = BufReader::new(child1.stdout.take().unwrap());
+    let mut startup_lines1 = Vec::new();
+    let mut listen_url1 = None;
+    for _ in 0..10 {
+        let mut line = String::new();
+        let n = reader1.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some(idx) = line.find("http://") {
+            listen_url1 = Some(line[idx..].trim().to_string());
+        }
+        startup_lines1.push(line);
+        if startup_lines1.iter().any(|l| l.contains("Credentials:")) {
+            break;
+        }
+    }
+    let output1 = startup_lines1.join("");
+    let url1 = listen_url1.expect("server printed listen URL");
+    assert!(
+        output1.contains("Saved Gemini cookie to .env (2 cookies)"),
+        "unexpected output: {output1}"
+    );
+    assert!(
+        output1.contains("Credentials: configured (source: cli)"),
+        "unexpected output: {output1}"
+    );
+    assert!(!output1.contains("cli_secret_sid"));
+    assert!(!output1.contains("cli_secret_ts"));
+
+    let health1: Value = reqwest::get(format!("{url1}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health1["authenticated"], true);
+
+    let _ = child1.kill();
+    let _ = child1.wait();
+
+    // Verify .env was written with the cookie
+    let dot_env_raw = fs::read_to_string(tmp.path.join(".env")).expect(".env created");
+    assert_eq!(
+        parse_dot_env(&dot_env_raw)
+            .get("GEMINI_COOKIE")
+            .map(String::as_str),
+        Some("__Secure-1PSID=cli_secret_sid; __Secure-1PSIDTS=cli_secret_ts")
+    );
+
+    // 2. Restart WITHOUT --auth and without GEMINI_COOKIE env var -> loads saved cookie from .env
+    let mut child2 = Command::new(bin)
+        .current_dir(&tmp.path)
+        .env_remove("GEMINI_COOKIE")
+        .env_remove("GEMINI_COOKIE_FILE")
+        .env_remove("GEMINI_SECURE_1PSID")
+        .env_remove("GEMINI_HAR_PATH")
+        .args(["--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server loading saved .env");
+
+    let mut reader2 = BufReader::new(child2.stdout.take().unwrap());
+    let mut startup_lines2 = Vec::new();
+    let mut listen_url2 = None;
+    for _ in 0..10 {
+        let mut line = String::new();
+        let n = reader2.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some(idx) = line.find("http://") {
+            listen_url2 = Some(line[idx..].trim().to_string());
+        }
+        startup_lines2.push(line);
+        if startup_lines2.iter().any(|l| l.contains("Credentials:")) {
+            break;
+        }
+    }
+    let output2 = startup_lines2.join("");
+    let url2 = listen_url2.expect("server 2 printed listen URL");
+    assert!(
+        output2.contains("Credentials: configured (source: env)"),
+        "unexpected output: {output2}"
+    );
+    let health2: Value = reqwest::get(format!("{url2}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health2["authenticated"], true);
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+
+    // 3. Pipe a >2 KiB cookie via bare `--auth` with `--env-file custom.env`
+    let long_val = "x".repeat(2500);
+    let piped_cookie = format!("__Secure-1PSID={long_val}; __Secure-1PSIDTS=ts_long\n");
+    let mut child3 = Command::new(bin)
+        .current_dir(&tmp.path)
+        .env_remove("GEMINI_COOKIE")
+        .args(["--auth", "--env-file", "custom.env", "--port", "0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn server with piped --auth");
+
+    {
+        let mut stdin = child3.stdin.take().unwrap();
+        stdin.write_all(piped_cookie.as_bytes()).unwrap();
+    }
+
+    let mut reader3 = BufReader::new(child3.stdout.take().unwrap());
+    let mut startup_lines3 = Vec::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        let n = reader3.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        startup_lines3.push(line);
+        if startup_lines3.iter().any(|l| l.contains("Credentials:")) {
+            break;
+        }
+    }
+    let output3 = startup_lines3.join("");
+    assert!(
+        output3.contains("Saved Gemini cookie to custom.env (2 cookies)"),
+        "unexpected output: {output3}"
+    );
+    assert!(output3.contains("Credentials: configured (source: cli)"));
+
+    let _ = child3.kill();
+    let _ = child3.wait();
+
+    let custom_env = fs::read_to_string(tmp.path.join("custom.env")).expect("custom.env created");
+    assert_eq!(
+        parse_dot_env(&custom_env)
+            .get("GEMINI_COOKIE")
+            .map(String::as_str),
+        Some(format!("__Secure-1PSID={long_val}; __Secure-1PSIDTS=ts_long").as_str())
+    );
 }
