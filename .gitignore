@@ -1,0 +1,16 @@
+# Rust build output
+/target
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Captured browser HAR files & exported cookies
+*.har
+cookies*.txt
+cookies*.json
+
+# OS artifacts & logs
+.DS_Store
+*.log
